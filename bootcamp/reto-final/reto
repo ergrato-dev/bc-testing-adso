@@ -245,8 +245,8 @@ api_arriba() { # levanta el backend limpio (o con fantasma) en RETO_API para los
   else
     local modulo=app.main:app
     [ -f "$E/fantasma" ] && modulo=fantasma_main:app
-    (cd "$P/api" && DATABASE_URL="postgresql+psycopg://reto:reto@localhost:$PORT_DB/$ENTS" \
-      exec .venv/bin/python -m uvicorn "$modulo" --port "$RETO_API") > "$log" 2>&1 &
+    (cd "$P/api" && py=.venv/bin/python && { [ -e "$py" ] || py=.venv/Scripts/python.exe; } && # Git Bash
+      DATABASE_URL="postgresql+psycopg://reto:reto@localhost:$PORT_DB/$ENTS" exec "$py" -m uvicorn "$modulo" --port "$RETO_API") > "$log" 2>&1 &
   fi
   API_PID=$!
   for i in $(seq 60); do

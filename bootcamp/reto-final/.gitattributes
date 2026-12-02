@@ -1,0 +1,3 @@
+# LF también en Windows: los mutantes de varias líneas buscan "\n" y Git para Windows
+# convierte a CRLF con core.autocrlf=true.
+* text=auto eol=lf

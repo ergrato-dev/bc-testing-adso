@@ -29,6 +29,8 @@ sus campos, y con eso se crean el API, el frontend y la BD.
 
 ## ✅ Requisitos
 
+- Una terminal bash: Linux, WSL2 o macOS con coreutils (`brew install coreutils`). En Windows sin
+  WSL, usa Git Bash.
 - Docker con Compose v2, Node 22+, pnpm y `curl`. Para FastAPI, también `uv`.
 - Haber hecho las recetas de las semanas 1 a 8: el reto usa las mismas herramientas y la misma
   arquitectura que la app de referencia.
