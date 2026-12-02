@@ -1,0 +1,743 @@
+#!/usr/bin/env bash
+# Reto final "Cazamutantes" — bc-testing-adso.
+#
+# Uso (desde bootcamp/reto-final/):
+#   ./reto iniciar "<tu dominio>"   genera tu app y esconde tus mutantes
+#   ./reto verificar                corre tu suite contra tus mutantes y suma XP
+#   ./reto pista <N>                muestra la siguiente pista de la misión N (cuesta XP)
+#   ./reto estado                   marcador en la terminal
+#   ./reto jefe                     libera al jefe final (requiere las misiones 6 y 7)
+#   ./reto informe                  genera informe-<slug>.md con sello para entregar
+#   ./reto sello <informe.md>       comprueba el sello de un informe (instructor)
+#   ./reto comparar <informes...>   busca archivos de test idénticos entre informes (instructor)
+#   ./reto borrar                   elimina tu partida (BD y carpeta partida/)
+#
+# Opciones de "iniciar" (si faltan, se preguntan):
+#   --entidad mascota --plural mascotas --campos "nombre, especie, edad" --max 30 --backend express|fastapi
+
+set -uo pipefail
+shopt -u patsub_replacement 2>/dev/null || true
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+P="$DIR/partida"   # partida del aprendiz (ignorada por git)
+E="$P/.reto"       # estado del juego
+LOGS="$E/logs"
+
+TITULOS=("" "Primer E2E" "Unitarias y cobertura" "Componentes" "Contrato del API" \
+  "Dobles de prueba" "Integración con BD" "Playwright a fondo" "CI completo" "Mutante fantasma")
+SEMANAS=("" "S1" "S2" "S3" "S4" "S5" "S6" "S7" "S8" "S1-S8")
+INSIGNIAS=("" "🎬 Primer contacto" "🔬 Microscopio" "🧩 Ensamblador" "📜 Notario del contrato" \
+  "🎭 Maestro de dobles" "🗄️ Guardián de datos" "🕹️ Titiritero" "🏭 Fábrica verde" "👻 Cazafantasmas")
+LADO=("" front back front back back back front - -)
+SUITE=("" e2e back front back back back e2e - -)
+XP_MUTANTE=50
+XP_MISION=(0 100 100 100 100 100 100 100 100 200)
+COSTO_PISTA=(0 10 20 40)
+NIVELES=("0 Aprendiz de laboratorio" "250 Cazador de bugs" "500 Domador de mutantes" "800 Exterminador" "1000 Leyenda QA")
+XP_MAX=1050
+RESERVADAS=" id data item items error loading saving form event created current loaded res req app db self
+  and as assert async await break case catch class const continue def default del delete do elif else enum
+  except export extends false finally for from function global if import in is lambda let new none nonlocal
+  not null or pass raise return super switch this throw true try typeof var void while with yield list type "
+
+die() { echo "✋ $*" >&2; exit 1; }
+dc() { (cd "$P" && docker compose "$@"); }
+ahora() { date +%s; }
+hora() { date -d "@$1" '+%Y-%m-%d %H:%M' 2>/dev/null || date -r "$1" '+%Y-%m-%d %H:%M'; }
+
+cargar() {
+  [ -f "$E/config" ] || die "No hay partida. Empieza con: ./reto iniciar \"<tu dominio>\""
+  # shellcheck disable=SC1091
+  . "$E/config"
+}
+
+# ---------------------------------------------------------------- tokens de la plantilla
+tokens() { # reemplaza los tokens de la plantilla en $1
+  local c="$1"
+  c=${c//__ENTS_P__/"$ENTS_P"}; c=${c//__ENTS_D__/"$ENTS_D"}; c=${c//__ENTS__/"$ENTS"}
+  c=${c//__ENT_P__/"$ENT_P"};   c=${c//__ENT_D__/"$ENT_D"};   c=${c//__ENT__/"$ENT"}
+  c=${c//__C1__/"$C1"}; c=${c//__C2__/"$C2"}; c=${c//__C3_U__/"$C3_U"}; c=${c//__C3__/"$C3"}
+  c=${c//__L1__/"$L1"}; c=${c//__L2__/"$L2"}; c=${c//__L3__/"$L3"}; c=${c//__MAX__/"$MAX"}
+  c=${c//__DOMINIO__/"$DOMINIO"}; c=${c//__SLUG__/"$SLUG"}
+  c=${c//__PORT_DB__/"$PORT_DB"}; c=${c//__PORT_API__/"$PORT_API"}; c=${c//__PORT_FRONT__/"$PORT_FRONT"}
+  printf '%s' "$c"
+}
+
+# ---------------------------------------------------------------- mutantes
+# mutantes.dat: tabla id, misión, lado, archivo, buscar, reemplazar, pista (comprimida).
+mutantes_tabla() { base64 -d "$DIR/mutantes.dat" | gzip -dc | grep -v '^#'; }
+
+ids_posibles() { # $1 misión -> ids posibles para tu backend (o el front)
+  local lado="${LADO[$1]}"
+  [ "$lado" = back ] && lado="$BACKEND"
+  mutantes_tabla | awk -F'\t' -v m="$1" -v l="$lado" '$2 == m && $3 == l {print $1}' | sort -u
+}
+
+mis_mutantes() { local v="MUT_$1"; echo "${!v:-}"; }
+muerto() { [ -f "$E/muerto-$1" ]; }
+
+fila_mutante() { # $1 id -> línea de la tabla para tu backend o el front
+  mutantes_tabla | awk -F'\t' -v id="$1" -v b="$BACKEND" '$1 == id && ($3 == "front" || $3 == b)' | head -1
+}
+
+desescapar() { local s="$1"; s="${s//\\n/$'\n'}"; printf '%s' "$s"; }
+
+ocurrencias() { # $1 texto $2 patrón
+  local sin="${1//"$2"/}"
+  echo $(( (${#1} - ${#sin}) / ${#2} ))
+}
+
+aplicar_mutante() { # $1 id; guarda una copia del archivo y lo marca como activo
+  local fila archivo buscar reemplazo c
+  fila=$(fila_mutante "$1")
+  IFS=$'\t' read -r _ _ _ archivo buscar reemplazo _ <<< "$fila"
+  archivo=$(tokens "$archivo"); buscar=$(desescapar "$(tokens "$buscar")"); reemplazo=$(desescapar "$(tokens "$reemplazo")")
+  c=$(cat "$P/$archivo"; printf x); c="${c%x}"
+  [ "$(ocurrencias "$c" "$buscar")" = 1 ] || { echo "el mutante $1 no aplica en $archivo"; return 1; }
+  cp "$P/$archivo" "$E/respaldo"
+  echo "$archivo" > "$E/activo"
+  printf '%s' "${c/"$buscar"/"$reemplazo"}" > "$P/$archivo"
+}
+
+restaurar() {
+  [ -f "$E/activo" ] || return 0
+  cp "$E/respaldo" "$P/$(cat "$E/activo")"
+  rm -f "$E/activo" "$E/respaldo"
+}
+
+pista_mutante() { tokens "$(fila_mutante "$1" | cut -f7)"; }
+
+# ---------------------------------------------------------------- utilidades del juego
+pistas_usadas() { cat "$E/pista$1" 2>/dev/null || echo 0; }
+superada() { [ -f "$E/m$1" ]; }
+
+xp_total() {
+  local n xp=0 k id
+  for n in 1 2 3 4 5 6 7; do
+    for id in $(mis_mutantes "$n"); do muerto "$id" && xp=$((xp + XP_MUTANTE)); done
+  done
+  superada 8 && xp=$((xp + XP_MISION[8]))
+  superada 9 && xp=$((xp + XP_MISION[9]))
+  for n in 1 2 3 4 5 6 7 8 9; do
+    for ((k = 1; k <= $(pistas_usadas "$n"); k++)); do xp=$((xp - COSTO_PISTA[k])); done
+  done
+  [ -f "$E/bonus_veloz" ] && xp=$((xp + 50))
+  [ "$xp" -lt 0 ] && xp=0
+  echo "$xp"
+}
+
+nivel() { # $1 xp -> "nombre|xp del siguiente nivel"
+  local i nombre="" sig=""
+  for i in "${!NIVELES[@]}"; do
+    if [ "$1" -ge "${NIVELES[i]%% *}" ]; then nombre="${NIVELES[i]#* }"; sig=""
+    elif [ -z "$sig" ]; then sig="${NIVELES[i]%% *}"; fi
+  done
+  echo "$nombre|$sig"
+}
+
+muertos() { # $1 misión -> "muertos/total"
+  local id m=0 t=0
+  for id in $(mis_mutantes "$1"); do t=$((t + 1)); muerto "$id" && m=$((m + 1)); done
+  echo "$m/$t"
+}
+
+insignias() {
+  local n sin=0
+  for n in 1 2 3 4 5 6 7 8 9; do superada "$n" && echo "${INSIGNIAS[n]}"; done
+  for n in 1 2 3 4 5 6 7 8 9; do superada "$n" && [ "$(pistas_usadas "$n")" = 0 ] && sin=$((sin + 1)); done
+  [ "$sin" -ge 3 ] && echo "🎯 Francotirador (3 misiones sin pistas)"
+  [ -f "$E/bonus_veloz" ] && echo "⚡ Relámpago (jefe en menos de 20 min)"
+}
+
+json_esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+
+escribir_estado() { # marcador web: partida/marcador/estado.js (se abre con file://, sin servidor)
+  local xp nv n sep="" ins
+  xp=$(xp_total); nv=$(nivel "$xp")
+  {
+    printf 'window.ESTADO = {"dominio":"%s","entidad":"%s","xp":%s,"xpMax":%s,"nivel":"%s","siguiente":"%s","actualizado":"%s",' \
+      "$(json_esc "$DOMINIO")" "$(json_esc "$ENTS_D")" "$xp" "$XP_MAX" "${nv%%|*}" "${nv#*|}" "$(date '+%H:%M:%S')"
+    printf '"misiones":['
+    for n in 1 2 3 4 5 6 7 8 9; do
+      printf '%s{"n":%s,"titulo":"%s","semana":"%s","xp":%s,"ok":%s,"pistas":%s,"insignia":"%s","mutantes":"%s"}' "$sep" "$n" \
+        "${TITULOS[n]}" "${SEMANAS[n]}" "${XP_MISION[n]}" "$(superada "$n" && echo true || echo false)" \
+        "$(pistas_usadas "$n")" "${INSIGNIAS[n]}" "$([ "$n" -le 7 ] && muertos "$n")"
+      sep=","
+    done
+    printf '],"insignias":['; sep=""
+    while IFS= read -r ins; do [ -n "$ins" ] && printf '%s"%s"' "$sep" "$ins" && sep=","; done < <(insignias)
+    printf '],"jefe":"%s"};\n' "$(cat "$E/tiempo_jefe" 2>/dev/null)"
+  } > "$P/marcador/estado.js"
+}
+
+barra() { # $1 valor $2 máximo
+  local llenos=$(($1 * 30 / $2)) i s=""
+  [ "$llenos" -lt 0 ] && llenos=0; [ "$llenos" -gt 30 ] && llenos=30
+  for ((i = 0; i < 30; i++)); do if [ "$i" -lt "$llenos" ]; then s+="█"; else s+="░"; fi; done
+  echo "$s"
+}
+
+marcador() {
+  local xp nv sig n marca extra
+  xp=$(xp_total); nv=$(nivel "$xp"); sig="${nv#*|}"
+  echo
+  echo "  ╔════════════════ 🧟 CAZAMUTANTES 🧟 ════════════════╗"
+  printf '    %s · %s (%s)\n' "$DOMINIO" "$ENTS_D" "$BACKEND"
+  printf '    Nivel: %s   XP: %s\n' "${nv%%|*}" "$xp"
+  printf '    %s %s\n' "$(barra "$xp" "$XP_MAX")" "${sig:+→ siguiente nivel a $sig XP}"
+  echo "  ╚═════════════════════════════════════════════════════╝"
+  for n in 1 2 3 4 5 6 7 8 9; do
+    if superada "$n"; then marca="✅"; else marca="⬜"; fi
+    extra=""; [ "$n" -le 7 ] && extra="🧟 $(muertos "$n")"
+    printf '   %s %s. %-24s %-6s %-8s pistas: %s\n' "$marca" "$n" "${TITULOS[n]}" "${SEMANAS[n]}" "$extra" "$(pistas_usadas "$n")"
+  done
+  echo
+  insignias | sed 's/^/   🏅 /'
+  echo "   Marcador web: file://$P/marcador/index.html"
+  echo
+}
+
+# ---------------------------------------------------------------- suites
+asegurar_bd() {
+  dc up -d --wait db >/dev/null 2>&1 || { echo "la BD no arranca: docker compose up -d --wait db (dentro de partida/)"; return 1; }
+}
+
+contar_tests() { # $1 suite
+  case "$1" in
+    back) if [ "$BACKEND" = express ]; then find "$P/api/tests" -name '*.test.js' | wc -l
+          else find "$P/api/tests" -name 'test_*.py' | wc -l; fi ;;
+    front) find "$P/front/tests" \( -name '*.test.js' -o -name '*.test.jsx' \) | wc -l ;;
+    e2e) find "$P/e2e/tests" -name '*.spec.js' 2>/dev/null | wc -l ;;
+  esac
+}
+
+correr() { # $1 suite, $2 "cobertura" para correr con el umbral; devuelve el código de la suite
+  local s="$1" cov="${2:-}" log="$LOGS/$1.log"
+  mkdir -p "$LOGS"
+  case "$s" in
+    back)
+      asegurar_bd || return 1
+      if [ "$BACKEND" = express ]; then
+        (cd "$P/api" && timeout 600 pnpm exec vitest run ${cov:+--coverage}) > "$log" 2>&1
+      else
+        local sin_cov=--no-cov
+        [ -n "$cov" ] && sin_cov=""
+        (cd "$P/api" && timeout 600 uv run --no-sync pytest -q -p no:cacheprovider $sin_cov) > "$log" 2>&1
+      fi ;;
+    front) (cd "$P/front" && timeout 600 pnpm exec vitest run ${cov:+--coverage}) > "$log" 2>&1 ;;
+    e2e)
+      api_arriba > "$LOGS/api-arranque.log" || return 1
+      (cd "$P/e2e" && CI=1 FRONT_PORT="$RETO_FRONT" API_PORT="$RETO_API" \
+        timeout 600 pnpm exec playwright test --retries=0 --reporter=line) > "$log" 2>&1 ;;
+  esac
+}
+
+API_PID=""
+api_arriba() { # levanta el backend limpio (o con fantasma) en RETO_API para los E2E
+  [ -n "$API_PID" ] && kill -0 "$API_PID" 2>/dev/null && return 0
+  asegurar_bd || return 1
+  local log="$LOGS/api.log" i
+  if [ "$BACKEND" = express ]; then
+    local entrada=src/server.js
+    [ -f "$E/fantasma" ] && entrada=src/.fantasma.js
+    (cd "$P/api" && PORT="$RETO_API" DATABASE_URL="postgres://reto:reto@localhost:$PORT_DB/$ENTS" \
+      exec node "$entrada") > "$log" 2>&1 &
+  else
+    local modulo=app.main:app
+    [ -f "$E/fantasma" ] && modulo=fantasma_main:app
+    (cd "$P/api" && DATABASE_URL="postgresql+psycopg://reto:reto@localhost:$PORT_DB/$ENTS" \
+      exec .venv/bin/python -m uvicorn "$modulo" --port "$RETO_API") > "$log" 2>&1 &
+  fi
+  API_PID=$!
+  for i in $(seq 60); do
+    curl -sf "http://localhost:$RETO_API/api/$ENTS" >/dev/null 2>&1 && return 0
+    kill -0 "$API_PID" 2>/dev/null || break
+    sleep 0.5
+  done
+  echo "el backend no arrancó (partida/.reto/logs/api.log)"; return 1
+}
+
+api_abajo() { if [ -n "$API_PID" ]; then kill "$API_PID" 2>/dev/null; wait "$API_PID" 2>/dev/null; fi; API_PID=""; }
+
+declare -A LIMPIA=()
+limpia() { # $1 suite: ¿pasa sin mutantes? (se calcula una vez por verificación)
+  if [ -z "${LIMPIA[$1]:-}" ]; then
+    if [ "$(contar_tests "$1")" = 0 ]; then LIMPIA[$1]=sin
+    elif correr "$1"; then LIMPIA[$1]=ok
+    else LIMPIA[$1]=falla; cp "$LOGS/$1.log" "$LOGS/$1-limpia.log"; fi
+  fi
+  case "${LIMPIA[$1]}" in
+    ok) return 0 ;;
+    sin) falta "aún no tienes tests en $(carpeta_suite "$1")"; return 1 ;;
+    *) falta "tu suite de $1 falla sin mutantes: ponla en verde primero (partida/.reto/logs/$1-limpia.log)"; return 1 ;;
+  esac
+}
+
+carpeta_suite() { case "$1" in back) echo "api/tests/" ;; front) echo "front/tests/" ;; e2e) echo "e2e/tests/" ;; esac; }
+
+cazar() { # $1 misión: corre la suite contra cada mutante vivo
+  local n="$1" s="${SUITE[$1]}" id k=0
+  for id in $(mis_mutantes "$n"); do
+    k=$((k + 1))
+    muerto "$id" && continue
+    aplicar_mutante "$id" > /dev/null || { falta "el mutante $k no aplica: avisa al instructor"; return 1; }
+    if correr "$s"; then
+      printf '       🧟 mutante %s: sigue vivo (tu suite pasa con él)\n' "$k"
+    else
+      ahora > "$E/muerto-$id"
+      printf '       💥 mutante %s: ¡eliminado! +%s XP\n' "$k" "$XP_MUTANTE"
+    fi
+    restaurar
+  done
+}
+
+# ---------------------------------------------------------------- comprobaciones por misión
+# Cada cN deja en MOTIVO lo que falta (además de los mutantes) y devuelve 1 si no cumple.
+falta() { MOTIVO="$*"; return 1; }
+hay() { grep -rqsE "$1" "${@:2}"; }
+
+umbral() { # $1 archivo -> umbral de líneas configurado (0 si no hay)
+  local v
+  v=$(grep -oE '(lines: *[0-9]+|fail_under *= *[0-9]+)' "$1" 2>/dev/null | grep -oE '[0-9]+' | head -1)
+  echo "${v:-0}"
+}
+
+c1() { :; }
+c2() {
+  local f="$P/api/vitest.config.js"
+  [ "$BACKEND" = fastapi ] && f="$P/api/pyproject.toml"
+  [ "$(umbral "$f")" -ge 80 ] || { falta "configura un umbral de cobertura de líneas ≥ 80 en api/$(basename "$f")"; return 1; }
+  correr back cobertura || { falta "tu suite del backend no cumple el umbral de cobertura (partida/.reto/logs/back.log)"; return 1; }
+}
+c3() { hay 'render\(' "$P/front/tests" || { falta "falta un test de componente con render() en front/tests/"; return 1; }; }
+c4() { hay '(supertest|TestClient)' "$P/api/tests" || { falta "falta un test de API con supertest o TestClient en api/tests/"; return 1; }; }
+c5() {
+  hay '(vi\.fn|vi\.spyOn|mocker|Mock\(|MagicMock)' "$P/api/tests" \
+    || { falta "falta un doble de prueba (vi.fn, vi.spyOn, mocker, Mock...) en api/tests/"; return 1; }
+}
+c6() {
+  hay '(createDb|createKnexRepository|SqlRepository|get_engine)' "$P/api/tests" \
+    || { falta "falta un test de integración que use la BD real (createDb / SqlRepository) en api/tests/"; return 1; }
+}
+c7() { hay 'page\.route' "$P/e2e/tests" || { falta "falta un test que controle la red con page.route en e2e/tests/"; return 1; }; }
+c8() {
+  local wf u
+  wf=$(find "$P/.github/workflows" -name '*.y*ml' 2>/dev/null | head -1)
+  [ -n "$wf" ] || { falta "falta el workflow en .github/workflows/"; return 1; }
+  for u in 'services:' 'postgres' 'pytest\|pnpm test' 'playwright' 'upload-artifact'; do
+    grep -q "$u" "$wf" || { falta "a $(basename "$wf") le falta: ${u//\\|/ o }"; return 1; }
+  done
+  ! grep -q 'continue-on-error: *true' "$wf" || { falta "un CI que no miente no usa continue-on-error: true"; return 1; }
+  ! grep -qE 'uses: .*@(main|master|latest)' "$wf" || { falta "fija las acciones a una versión (nada de @main, @master ni @latest)"; return 1; }
+  [ "$(umbral "$P/front/vite.config.js")" -ge 80 ] || { falta "configura un umbral de cobertura de líneas ≥ 80 en front/vite.config.js"; return 1; }
+  correr front cobertura || { falta "la suite del front no cumple el umbral (partida/.reto/logs/front.log)"; return 1; }
+  c2
+}
+
+verificar() {
+  cargar
+  trap limpieza EXIT
+  trap 'exit 130' INT TERM
+  restaurar
+  local n id vivos
+  echo
+  for n in 1 2 3 4 5 6 7 8; do
+    if superada "$n"; then printf '  ✅ %s. %s\n' "$n" "${TITULOS[n]}"; continue; fi
+    printf '  🔎 %s. %s (%s)\n' "$n" "${TITULOS[n]}" "${SEMANAS[n]}"
+    MOTIVO=""
+    if [ "$n" -le 7 ]; then limpia "${SUITE[n]}" && cazar "$n"; fi
+    [ -z "$MOTIVO" ] && "c$n"
+    vivos=0
+    for id in $(mis_mutantes "$n"); do muerto "$id" || vivos=$((vivos + 1)); done
+    if [ -z "$MOTIVO" ] && [ "$vivos" = 0 ]; then
+      ahora > "$E/m$n"
+      printf '  🎉 %s. %s — ¡superada!  %s\n' "$n" "${TITULOS[n]}" "${INSIGNIAS[n]}"
+      [ "$n" = 8 ] && printf '       +%s XP\n' "${XP_MISION[8]}"
+    elif [ -n "$MOTIVO" ]; then
+      printf '       ⬜ %s\n' "$MOTIVO"
+    else
+      printf '       ⬜ quedan %s mutante(s) vivo(s): escribe tests que fallen con ellos\n' "$vivos"
+    fi
+  done
+  if superada 9; then printf '  ✅ 9. %s\n' "${TITULOS[9]}"
+  elif [ -f "$E/jefe_inicio" ]; then batalla
+  fi
+  escribir_estado
+  marcador
+}
+
+# ---------------------------------------------------------------- jefe final
+FANTASMA_PID=""
+fantasma_dentro() {
+  touch "$E/fantasma"
+  if [ "$BACKEND" = express ]; then
+    cat > "$P/api/src/.fantasma.js" <<'EOF'
+// 👻 Backend con fantasma: respuestas lentas al azar (lo escribe ./reto y lo borra al terminar)
+import express from 'express';
+import { createApp } from './app.js';
+import { createDb, createKnexRepository, ensureSchema } from './repository.js';
+
+const db = createDb();
+await ensureSchema(db);
+const app = express();
+app.use((req, res, next) => setTimeout(next, Math.random() * 1200));
+app.use(createApp(createKnexRepository(db)));
+app.listen(Number(process.env.PORT));
+EOF
+  else
+    cat > "$P/api/fantasma_main.py" <<'EOF'
+# 👻 Backend con fantasma: respuestas lentas al azar (lo escribe ./reto y lo borra al terminar)
+import asyncio
+import random
+
+from app.main import app
+
+
+@app.middleware("http")
+async def fantasma(request, call_next):
+    await asyncio.sleep(random.random() * 1.2)
+    return await call_next(request)
+EOF
+  fi
+  # Registros que aparecen solos mientras corren tus tests
+  (
+    while :; do
+      dc exec -T db psql -U reto -d "$ENTS" -qc \
+        "INSERT INTO $ENTS ($C1, $C2, $C3) VALUES ('👻 Fantasma $RANDOM', 'fantasma', 0)" >/dev/null 2>&1
+      sleep 0.4
+    done
+  ) &
+  FANTASMA_PID=$!
+}
+
+fantasma_fuera() {
+  if [ -n "$FANTASMA_PID" ]; then kill "$FANTASMA_PID" 2>/dev/null; wait "$FANTASMA_PID" 2>/dev/null; fi
+  FANTASMA_PID=""
+  rm -f "$E/fantasma" "$P/api/src/.fantasma.js" "$P/api/fantasma_main.py"
+}
+
+limpieza() { restaurar; api_abajo; fantasma_fuera; }
+
+batalla() {
+  local r gano=0 dur
+  echo "  👻 9. ${TITULOS[9]}: tu suite debe pasar 5 veces seguidas con el fantasma suelto"
+  api_abajo
+  fantasma_dentro
+  for r in 1 2 3 4 5; do
+    if ! correr back; then
+      printf '       💀 ronda %s: falló la suite del backend (partida/.reto/logs/back.log)\n' "$r"; break
+    fi
+    if ! correr e2e; then
+      printf '       💀 ronda %s: fallaron los E2E (partida/.reto/logs/e2e.log)\n' "$r"; break
+    fi
+    printf '       ⚔️  ronda %s: en verde\n' "$r"
+    [ "$r" = 5 ] && gano=1
+  done
+  api_abajo
+  fantasma_fuera
+  [ "$gano" = 1 ] || return 0
+  ahora > "$E/m9"
+  dur=$(( $(cat "$E/m9") - $(cat "$E/jefe_inicio") ))
+  echo "$((dur / 60)) min $((dur % 60)) s" > "$E/tiempo_jefe"
+  [ "$dur" -lt 1200 ] && touch "$E/bonus_veloz"
+  dc exec -T db psql -U reto -d "$ENTS" -qc "DELETE FROM $ENTS WHERE $C2 = 'fantasma'" >/dev/null 2>&1
+  printf '  🎉 9. %s — ¡derrotado en %s! +%s XP  %s\n' "${TITULOS[9]}" "$(cat "$E/tiempo_jefe")" "${XP_MISION[9]}" "${INSIGNIAS[9]}"
+}
+
+jefe() {
+  cargar
+  superada 6 && superada 7 || die "El jefe solo aparece cuando superas las misiones 6 (BD) y 7 (Playwright a fondo)."
+  superada 9 && die "Ya venciste al jefe."
+  [ -f "$E/jefe_inicio" ] || ahora > "$E/jefe_inicio"
+  cat <<EOF
+
+  👻👻👻  EL MUTANTE FANTASMA HA LLEGADO  👻👻👻
+  $(hora "$(cat "$E/jefe_inicio")") — En $DOMINIO pasan cosas raras: el API responde tarde, a veces
+  mucho, y aparecen $ENTS que nadie registró. Nada de eso es un defecto: así es producción.
+  Tus tests sí tienen que soportarlo. Con el fantasma suelto, tu suite del backend y tus E2E
+  deben pasar 5 veces seguidas. ./reto verificar lanza la batalla.
+  (Menos de 20 minutos = insignia ⚡ Relámpago)
+
+EOF
+}
+
+# ---------------------------------------------------------------- iniciar
+ascii() { printf '%s' "$1" | sed 'y/ÁÉÍÓÚÜÑáéíóúüñ/AEIOUUNaeiouun/' | tr '[:upper:]' '[:lower:]'; }
+ident() { ascii "$1" | LC_ALL=C tr -cs 'a-z0-9' '_' | sed 's/^_*//; s/_*$//'; }
+pascal() { local p out=""; for p in ${1//_/ }; do out+="${p^}"; done; printf '%s' "$out"; }
+titulo() { local s="${1//_/ }"; printf '%s' "${s^}"; }
+plural() { case "$1" in *[aeiou]) echo "${1}s" ;; *z) echo "${1%z}ces" ;; *) echo "${1}es" ;; esac; }
+
+preguntar() { # $1 texto, $2 valor por defecto
+  local r
+  { printf '%s%s: ' "$1" "${2:+ [$2]}" > /dev/tty; read -r r < /dev/tty; } 2>/dev/null
+  echo "${r:-${2:-}}"
+}
+
+valido() { [[ "$1" =~ ^[a-z][a-z0-9_]{1,29}$ ]] && [[ "$RESERVADAS" != *" $1 "* ]]; }
+
+iniciar() {
+  local dominio="" entidad="" plural_="" campos="" max="" backend="" h
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --entidad) entidad="$2"; shift 2 ;;
+      --plural) plural_="$2"; shift 2 ;;
+      --campos) campos="$2"; shift 2 ;;
+      --max) max="$2"; shift 2 ;;
+      --backend) backend="$2"; shift 2 ;;
+      *) dominio="${dominio:+$dominio }$1"; shift ;;
+    esac
+  done
+  [ -n "$dominio" ] || die 'Uso: ./reto iniciar "<tu dominio>"   (el que te asignó el instructor)'
+  [ -d "$P" ] && die "Ya tienes una partida en $P. Para empezar de cero: ./reto borrar"
+  for h in docker node pnpm curl gzip base64 timeout; do command -v "$h" >/dev/null || die "Necesitas $h"; done
+  docker compose version >/dev/null 2>&1 || die "Necesitas Docker Compose v2"
+
+  echo "🧟 Dominio: $dominio. Describe la entidad principal de tu sistema."
+  [ -n "$entidad" ] || entidad=$(preguntar "Entidad en singular (ej. mascota, pedido, cita)")
+  [ -n "$plural_" ] || plural_=$(preguntar "Plural" "$(plural "$entidad")")
+  [ -n "$campos" ] || campos=$(preguntar "Tres campos: dos de texto y el último numérico entero (ej. nombre, especie, edad)")
+  local c1 c2 c3
+  IFS=, read -r c1 c2 c3 <<< "$campos"
+  [ -n "$max" ] || max=$(preguntar "Valor máximo permitido para '${c3# }' (entero)" "100")
+  [ -n "$backend" ] || backend=$(preguntar "Backend: express o fastapi" "express")
+
+  [[ "$max" =~ ^[1-9][0-9]{0,6}$ ]] || die "El máximo debe ser un entero entre 1 y 9999999"
+  [ "$backend" = express ] || [ "$backend" = fastapi ] || die "Backend: express o fastapi"
+  [ "$backend" = fastapi ] && { command -v uv >/dev/null || die "Necesitas uv para FastAPI"; }
+  local v
+  for v in "$(ident "$entidad")" "$(ident "$plural_")" "$(ident "$c1")" "$(ident "$c2")" "$(ident "$c3")"; do
+    valido "$v" || die "'$v' no sirve como nombre: usa al menos 2 letras y evita palabras reservadas (id, list, type, class...)"
+  done
+  [ "$(printf '%s\n' "$(ident "$c1")" "$(ident "$c2")" "$(ident "$c3")" | sort -u | wc -l)" = 3 ] || die "Los tres campos deben ser distintos"
+  [ "$(ident "$entidad")" != "$(ident "$plural_")" ] || die "El plural debe ser distinto del singular"
+
+  local slug seed base
+  slug=$(ascii "$dominio" | LC_ALL=C tr -cs 'a-z0-9' '-' | sed 's/^-*//; s/-*$//' | cut -c1-20 | sed 's/-*$//')
+  [ -n "$slug" ] || die "El dominio debe tener letras o números"
+  case "$slug" in [0-9]*) slug="d-$slug" ;; esac
+  seed=$(printf '%s|%s' "$slug" "$(ident "$entidad")" | cksum | cut -d' ' -f1)
+  base=$((seed % 400))
+
+  mkdir -p "$E" "$LOGS"
+  {
+    printf 'DOMINIO=%q\nSLUG=%q\nSEED=%q\nBACKEND=%q\nMAX=%q\n' "$dominio" "$slug" "$seed" "$backend" "$max"
+    printf 'ENT=%q\nENTS=%q\nENT_P=%q\nENTS_P=%q\n' "$(ident "$entidad")" "$(ident "$plural_")" \
+      "$(pascal "$(ident "$entidad")")" "$(pascal "$(ident "$plural_")")"
+    printf 'ENT_D=%q\nENTS_D=%q\n' "$(titulo "$(echo "$entidad" | xargs)")" "$(titulo "$(echo "$plural_" | xargs)")"
+    printf 'C1=%q\nC2=%q\nC3=%q\nC3_U=%q\n' "$(ident "$c1")" "$(ident "$c2")" "$(ident "$c3")" "$(ident "$c3" | tr '[:lower:]' '[:upper:]')"
+    printf 'L1=%q\nL2=%q\nL3=%q\n' "$(titulo "$(echo "$c1" | xargs)")" "$(titulo "$(echo "$c2" | xargs)")" "$(titulo "$(echo "$c3" | xargs)")"
+    printf 'PORT_DB=%q\nPORT_API=%q\nPORT_FRONT=%q\nRETO_API=%q\nRETO_FRONT=%q\nINICIO=%q\n' \
+      $((5500 + base)) $((8100 + base)) $((4200 + base)) $((9100 + base)) $((4600 + base)) "$(ahora)"
+  } > "$E/config"
+  cargar
+
+  # Copia la plantilla y reemplaza los tokens en nombres y contenidos
+  cp -r "$DIR/plantilla/api-$BACKEND" "$P/api"
+  cp -r "$DIR/plantilla/front" "$DIR/plantilla/e2e" "$DIR/plantilla/compose.yaml" "$P/"
+  mkdir -p "$P/e2e/tests" "$P/.github/workflows" "$P/marcador"
+  cp "$DIR/marcador/index.html" "$P/marcador/"
+  local f c
+  while IFS= read -r f; do mv "$f" "$(tokens "$f")"; done < <(find "$P" -name '*__*__*' -type f)
+  while IFS= read -r f; do
+    c=$(cat "$f"; printf x); c="${c%x}"
+    tokens "$c" > "$f"
+  done < <(find "$P/api" "$P/front" "$P/e2e" "$P/compose.yaml" -type f)
+
+  # Mutantes elegidos por la semilla: 2 por misión, distintos según el dominio y la entidad
+  local n ids k i j
+  for n in 1 2 3 4 5 6 7; do
+    mapfile -t ids < <(ids_posibles "$n")
+    k=${#ids[@]}; [ "$k" -ge 2 ] || die "mutantes.dat incompleto para la misión $n"
+    i=$(( (seed / (n * 7 + 1)) % k )); j=$(( (i + 1 + (seed / (n * 13 + 3)) % (k - 1)) % k ))
+    printf 'MUT_%s=%q\n' "$n" "${ids[i]} ${ids[j]}" >> "$E/config"
+  done
+  cargar
+  # Cada mutante debe aplicar sobre el código limpio: si no, es un error del reto, no tuyo
+  for n in 1 2 3 4 5 6 7; do
+    for i in $(mis_mutantes "$n"); do
+      aplicar_mutante "$i" >/dev/null || die "El mutante $i no aplica: avisa al instructor"
+      restaurar
+    done
+  done
+
+  ficha
+  echo "⏳ Instalando dependencias (la primera vez tarda unos minutos)..."
+  if [ "$BACKEND" = express ]; then
+    (cd "$P/api" && pnpm install --prefer-offline --reporter=silent) || die "Falló pnpm install en api/"
+  else
+    (cd "$P/api" && uv sync -q) || die "Falló uv sync en api/"
+  fi
+  (cd "$P/front" && pnpm install --prefer-offline --reporter=silent) || die "Falló pnpm install en front/"
+  (cd "$P/e2e" && pnpm install --prefer-offline --reporter=silent && pnpm exec playwright install chromium >/dev/null) \
+    || die "Falló la instalación de e2e/"
+  echo "⏳ Levantando la base de datos..."
+  asegurar_bd >/dev/null || die "No se pudo levantar la BD: revisa 'docker compose ps' dentro de partida/"
+  escribir_estado
+
+  cat <<EOF
+
+  🧟 CAZAMUTANTES — $DOMINIO
+  Alguien metió mutantes en el código de $ENTS_D: cambios pequeños que rompen el sistema
+  sin que nadie lo note... salvo una buena suite de tests. Escríbela y elimínalos a todos.
+
+  Tu app:        partida/   (empieza por partida/ficha.md)
+  Misiones:      misiones/01-primer-e2e.md ... misiones/09-jefe-final.md
+  Marcador web:  file://$P/marcador/index.html
+  Para cazar:    ./reto verificar
+
+EOF
+}
+
+ficha() {
+  local arranque tests_api
+  if [ "$BACKEND" = express ]; then
+    arranque="cd api && pnpm start"; tests_api="cd api && pnpm test"
+  else
+    arranque="cd api && uv run uvicorn app.main:app --port $PORT_API"; tests_api="cd api && uv run pytest"
+  fi
+  cat > "$P/ficha.md" <<EOF
+# Ficha — $DOMINIO
+
+| Dato | Valor |
+|---|---|
+| Dominio | $DOMINIO |
+| Entidad | $ENT_D (\`$ENT\`), plural $ENTS_D (\`$ENTS\`) |
+| Campos | \`$C1\` (texto, obligatorio), \`$C2\` (texto, obligatorio), \`$C3\` (entero de 0 a $MAX) |
+| Backend | $BACKEND |
+| API | http://localhost:$PORT_API |
+| Frontend | http://localhost:$PORT_FRONT |
+| BD PostgreSQL | \`localhost:$PORT_DB\`, base \`$ENTS\`, usuario y contraseña \`reto\` |
+
+## Contrato del API
+
+| Método | Ruta | Respuestas |
+|---|---|---|
+| \`GET\` | \`/api/$ENTS\` | 200 con la lista, ordenada por \`id\` |
+| \`GET\` | \`/api/$ENTS/{id}\` | 200 con el registro · 404 \`{"detail": "$ENT not found"}\` |
+| \`POST\` | \`/api/$ENTS\` | 201 con el registro creado · 422 \`{"detail": "..."}\` |
+| \`DELETE\` | \`/api/$ENTS/{id}\` | 204 · 404 |
+
+Reglas: \`$C1\` y \`$C2\` son obligatorios y se guardan sin espacios al inicio ni al final;
+\`$C3\` es un entero entre 0 y $MAX, ambos incluidos. Al crear, el servicio avisa al notificador
+con el registro guardado; si el notificador falla, el registro se guarda igual.
+
+## Comandos (desde partida/)
+
+| Para | Comando |
+|---|---|
+| Levantar la BD | \`docker compose up -d --wait db\` |
+| Arrancar el backend | \`$arranque\` |
+| Tests del backend | \`$tests_api\` |
+| Tests del front | \`cd front && pnpm test\` |
+| Abrir el front | \`cd front && pnpm dev --port $PORT_FRONT\` |
+| E2E (con el backend arriba) | \`cd e2e && pnpm test\` |
+EOF
+}
+
+# ---------------------------------------------------------------- pistas, informe, sello
+pista() {
+  cargar
+  local n="${1:-}" usadas sig f r id
+  [[ "$n" =~ ^[1-9]$ ]] || die "Uso: ./reto pista <1-9>"
+  superada "$n" && die "La misión $n ya está superada"
+  usadas=$(pistas_usadas "$n"); sig=$((usadas + 1))
+  [ "$sig" -le 3 ] || die "Ya viste las 3 pistas de la misión $n. Pregunta al instructor."
+  f=$(ls "$DIR"/misiones/0"$n"-*.md)
+  printf 'La pista %s de la misión %s cuesta %s XP. ¿La quieres? [s/N] ' "$sig" "$n" "${COSTO_PISTA[sig]}"
+  read -r r; [ "$r" = s ] || [ "$r" = S ] || exit 0
+  echo "$sig" > "$E/pista$n"
+  echo
+  tokens "$(awk -v k="### Pista $sig" '$0 == k {p = 1; next} /^##/ {p = 0} p' "$f")"
+  echo
+  if [ "$sig" = 2 ] && [ "$n" -le 7 ]; then
+    echo "Tus mutantes de esta misión:"
+    for id in $(mis_mutantes "$n"); do
+      printf '  %s %s\n' "$(muerto "$id" && echo 💥 || echo 🧟)" "$(pista_mutante "$id")"
+    done
+    echo
+  fi
+  escribir_estado
+}
+
+sellar() { sed '/^Sello: /d' "$1" | sha256sum | cut -c1-32; }
+
+huella_archivo() { tr -d '[:space:]' < "$1" | sha256sum | cut -c1-16; }
+
+informe() {
+  cargar
+  local f="$DIR/informe-$SLUG.md" n xp t
+  xp=$(xp_total)
+  {
+    echo "# Informe Cazamutantes — $DOMINIO"
+    echo
+    echo "- Slug: \`$SLUG\` · Entidad: \`$ENT\` (\`$C1\`, \`$C2\`, \`$C3\` ≤ $MAX) · Backend: $BACKEND"
+    echo "- Inicio: $(hora "$INICIO") · Informe: $(hora "$(ahora)")"
+    echo "- XP: $xp · Nivel: $(nivel "$xp" | cut -d'|' -f1)"
+    echo "- Jefe final: $(cat "$E/tiempo_jefe" 2>/dev/null || echo 'sin vencer')"
+    echo
+    echo "| # | Misión | Semana | Mutantes eliminados | Superada | Pistas |"
+    echo "|---|---|---|---|---|---|"
+    for n in 1 2 3 4 5 6 7 8 9; do
+      t="—"; [ "$n" -le 7 ] && t=$(muertos "$n")
+      echo "| $n | ${TITULOS[n]} | ${SEMANAS[n]} | $t | $(superada "$n" && hora "$(cat "$E/m$n")" || echo '—') | $(pistas_usadas "$n") |"
+    done
+    echo
+    echo "## Insignias"
+    echo
+    insignias | sed 's/^/- /'
+    echo
+    echo "## Huellas de la suite"
+    echo
+    echo "Huella de cada archivo de test y del workflow, sin espacios ni saltos de línea."
+    echo
+    while IFS= read -r t; do
+      echo "- huella \`$(huella_archivo "$P/$t")\` $t ($(wc -l < "$P/$t") líneas)"
+    done < <(cd "$P" && find api/tests front/tests e2e/tests .github -type f \
+      \( -name '*.js' -o -name '*.jsx' -o -name '*.py' -o -name '*.yml' -o -name '*.yaml' \) \
+      ! -name memory-repository.js ! -name setup.js ! -name fakes.py 2>/dev/null | sort)
+    echo
+  } > "$f"
+  echo "Sello: $(sellar "$f")" >> "$f"
+  echo "📄 Informe listo: $f — entrégalo al instructor."
+}
+
+sello() {
+  local f="${1:-}"
+  [ -f "$f" ] || die "Uso: ./reto sello <informe.md>"
+  if grep -q "^Sello: $(sellar "$f")$" "$f"; then echo "✅ Sello válido: el informe no se editó después de generarse."
+  else echo "❌ Sello inválido: el informe se modificó a mano."; exit 1; fi
+}
+
+comparar() { # archivos de test con la misma huella en informes distintos
+  [ $# -ge 2 ] || die "Uso: ./reto comparar informe-a.md informe-b.md ..."
+  local rep
+  rep=$(grep -H -oE 'huella .[0-9a-f]{16}. [^ ]+' "$@" | sed -E 's/:huella .([0-9a-f]{16}). / \1 /' \
+    | awk '{ if (!seen[$2 SUBSEP $1]++) { n[$2]++; d[$2] = d[$2] "\n     " $1 " (" $3 ")" } }
+           END { for (h in n) if (n[h] > 1) print "⚠️  " h d[h] }')
+  if [ -n "$rep" ]; then echo "Archivos idénticos en informes distintos:"; echo "$rep"
+  else echo "✅ Ningún archivo de test se repite entre estos informes."; fi
+}
+
+borrar() {
+  cargar
+  local r
+  printf 'Esto borra la BD y la carpeta partida/ de %s (también tus tests). ¿Seguro? [s/N] ' "$DOMINIO"
+  read -r r; [ "$r" = s ] || [ "$r" = S ] || exit 0
+  dc down -v --remove-orphans >/dev/null 2>&1
+  rm -rf "$P"
+  echo "Partida eliminada."
+}
+
+case "${1:-}" in
+  iniciar) shift; iniciar "$@" ;;
+  verificar) verificar ;;
+  pista) pista "${2:-}" ;;
+  estado) cargar; escribir_estado; marcador ;;
+  jefe) jefe ;;
+  informe) informe ;;
+  sello) sello "${2:-}" ;;
+  comparar) shift; comparar "$@" ;;
+  borrar) borrar ;;
+  *) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac

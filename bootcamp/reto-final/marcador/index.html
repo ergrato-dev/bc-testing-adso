@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cazamutantes — marcador</title>
+<style>
+  :root { --bg:#0d1117; --panel:#161b22; --borde:#30363d; --texto:#e6edf3; --tenue:#8b949e; --ok:#3fb950; --xp:#a371f7; --vivo:#f85149; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, sans-serif; background:var(--bg); color:var(--texto); }
+  main { max-width: 960px; margin: 0 auto; padding: 24px; }
+  header { display:flex; justify-content:space-between; align-items:flex-end; gap:16px; flex-wrap:wrap; }
+  h1 { margin:0; font-size:1.6rem; } h1 small { color:var(--tenue); font-weight:400; font-size:.9rem; display:block; }
+  .nivel { text-align:right; } .nivel b { font-size:1.4rem; color:var(--xp); display:block; }
+  .barra { height:18px; background:var(--panel); border:1px solid var(--borde); border-radius:9px; overflow:hidden; margin:16px 0 4px; }
+  .barra div { height:100%; background:linear-gradient(90deg, var(--xp), #d2a8ff); transition: width .6s; }
+  .meta { color:var(--tenue); font-size:.85rem; display:flex; justify-content:space-between; }
+  .misiones { display:grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap:12px; margin-top:24px; }
+  .mision { background:var(--panel); border:1px solid var(--borde); border-radius:10px; padding:14px; }
+  .mision.ok { border-color: var(--ok); }
+  .mision .cab { display:flex; justify-content:space-between; color:var(--tenue); font-size:.8rem; }
+  .mision h2 { font-size:1rem; margin:6px 0; }
+  .mision .zombis { font-size:1.4rem; letter-spacing:4px; }
+  .mision .estado { font-size:.85rem; color:var(--tenue); }
+  .mision.ok .estado { color:var(--ok); }
+  .mision.jefe { grid-column: 1 / -1; text-align:center; }
+  .insignias { display:flex; flex-wrap:wrap; gap:8px; margin-top:24px; }
+  .insignias span { background:var(--panel); border:1px solid var(--borde); border-radius:16px; padding:6px 12px; font-size:.9rem; }
+  .vacio { color:var(--tenue); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1 id="dominio">🧟 Cazamutantes<small>esperando estado... corre ./reto verificar</small></h1>
+    <div class="nivel"><span id="xp">0 XP</span><b id="nivel">—</b></div>
+  </header>
+  <div class="barra" role="progressbar" aria-label="Experiencia" aria-valuemin="0"><div id="barra" style="width:0"></div></div>
+  <div class="meta"><span id="siguiente"></span><span id="actualizado"></span></div>
+  <section class="misiones" id="misiones" aria-label="Misiones"></section>
+  <section class="insignias" id="insignias" aria-label="Insignias"></section>
+</main>
+<script>
+  // Lee estado.js (lo escribe ./reto) cada 3 s. Funciona abriendo el archivo, sin servidor.
+  const $ = (id) => document.getElementById(id);
+  const el = (tag, cls, txt) => Object.assign(document.createElement(tag), { className: cls || '', textContent: txt || '' });
+
+  function zombis(texto) { // "1/2" -> 💥🧟
+    if (!texto) return '';
+    const [muertos, total] = texto.split('/').map(Number);
+    return '💥'.repeat(muertos) + '🧟'.repeat(total - muertos);
+  }
+
+  function pintar(e) {
+    $('dominio').replaceChildren('🧟 Cazamutantes — ' + e.dominio, el('small', '', e.entidad));
+    $('xp').textContent = e.xp + ' XP';
+    $('nivel').textContent = e.nivel;
+    $('barra').style.width = Math.min(100, e.xp / e.xpMax * 100) + '%';
+    $('barra').parentElement.setAttribute('aria-valuemax', e.xpMax);
+    $('barra').parentElement.setAttribute('aria-valuenow', e.xp);
+    $('siguiente').textContent = e.siguiente ? 'Siguiente nivel a ' + e.siguiente + ' XP' : '¡Nivel máximo!';
+    $('actualizado').textContent = 'Actualizado ' + e.actualizado;
+    $('misiones').replaceChildren(...e.misiones.map((m) => {
+      const d = el('article', 'mision' + (m.ok ? ' ok' : '') + (m.n === 9 ? ' jefe' : ''));
+      const cab = el('div', 'cab');
+      cab.append(el('span', '', 'Misión ' + m.n + ' · ' + m.semana), el('span', '', m.xp + ' XP'));
+      d.append(cab, el('h2', '', (m.n === 9 ? '👻 ' : '') + m.titulo));
+      if (m.mutantes) d.append(el('div', 'zombis', zombis(m.mutantes)));
+      d.append(el('div', 'estado', m.ok ? '✔ ' + m.insignia + (m.n === 9 && e.jefe ? ' · ' + e.jefe : '')
+        : (m.pistas ? m.pistas + ' pista(s) usada(s)' : 'Pendiente')));
+      return d;
+    }));
+    const ins = e.insignias.length ? e.insignias : ['Aún sin insignias: ¡a cazar el primer mutante!'];
+    $('insignias').replaceChildren(...ins.map((t) => el('span', e.insignias.length ? '' : 'vacio', t)));
+  }
+
+  function cargar() {
+    const s = document.createElement('script');
+    s.src = 'estado.js?' + Date.now();
+    s.onload = () => { if (window.ESTADO) pintar(window.ESTADO); s.remove(); };
+    s.onerror = () => s.remove();
+    document.head.append(s);
+  }
+  cargar(); setInterval(cargar, 3000);
+</script>
+</body>
+</html>

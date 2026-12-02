@@ -151,3 +151,7 @@ instructor/
 
 # PDFs generados por export-pdf.sh
 *_pdf
+
+# Reto final: partida y informes de cada aprendiz
+bootcamp/reto-final/partida/
+bootcamp/reto-final/informe-*.md

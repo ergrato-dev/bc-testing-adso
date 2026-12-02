@@ -68,6 +68,7 @@ Al finalizar, cada integrante del grupo, **no solo el grupo**, es capaz de:
 | 9 | [**Integrador**: suite completa y sustentación](bootcamp/week-09-integrador/README.md) | — |
 | 10 | [*(Opcional)* TDD sobre una historia de usuario nueva](bootcamp/week-10-tdd/README.md) | Todos |
 | 11 | [*(Opcional)* Pruebas de carga y estrés con k6](bootcamp/week-11-pruebas_de_carga/README.md) | k6 (todos) |
+| 🧟 | [**Reto final**: Cazamutantes, individual y gamificado (3.5 h)](bootcamp/reto-final/README.md) | Express · FastAPI + React + Playwright |
 
 Detalle en [docs/plan-estudios.md](docs/plan-estudios.md).
 

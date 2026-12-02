@@ -36,6 +36,7 @@ Each week covers **one shared topic** with **recipes per stack**, so every team 
 | 9 | **Capstone**: full suite and oral defense |
 | 10 | *(Optional)* TDD on a new user story |
 | 11 | *(Optional)* Load and stress testing with k6 |
+| 🧟 | **Final challenge**: Mutant Hunters, individual and gamified (3.5 h) |
 
 ## Quality is mandatory
 
