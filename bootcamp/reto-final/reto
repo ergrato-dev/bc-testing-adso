@@ -151,6 +151,9 @@ insignias() {
 
 json_esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 
+# En Git Bash, /c/Users/... no abre en el navegador de Windows: hace falta C:/Users/...
+url_archivo() { if command -v cygpath >/dev/null; then echo "file:///$(cygpath -m "$1")"; else echo "file://$1"; fi; }
+
 escribir_estado() { # marcador web: partida/marcador/estado.js (se abre con file://, sin servidor)
   local xp nv n sep="" ins
   xp=$(xp_total); nv=$(nivel "$xp")
@@ -193,7 +196,7 @@ marcador() {
   done
   echo
   insignias | sed 's/^/   🏅 /'
-  echo "   Marcador web: file://$P/marcador/index.html"
+  echo "   Marcador web: $(url_archivo "$P/marcador/index.html")"
   echo
 }
 
@@ -583,7 +586,7 @@ iniciar() {
 
   Tu app:        partida/   (empieza por partida/ficha.md)
   Misiones:      misiones/01-primer-e2e.md ... misiones/09-jefe-final.md
-  Marcador web:  file://$P/marcador/index.html
+  Marcador web:  $(url_archivo "$P/marcador/index.html")
   Para cazar:    ./reto verificar
 
 EOF
