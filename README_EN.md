@@ -38,6 +38,20 @@ Each week covers **one shared topic** with **recipes per stack**, so every team 
 | 11 | *(Optional)* Load and stress testing with k6 |
 | 🧟 | **Final challenge**: Mutant Hunters, individual and gamified (3.5 h) |
 
+<!-- uso-ia:inicio -->
+## 🤖 AI Use and Academic Integrity
+
+> [!IMPORTANT]
+> **You may use AI, but you must disclose and cite it.** Every submission includes a `USO-IA.md` file,
+> even if you did not use AI. Submissions without it are not graded. Concealing AI use is treated as
+> plagiarism.
+
+- 📜 [AI use policy](docs/uso-de-ia.md) (in Spanish): what to disclose, how to cite it and how it affects grading.
+- 📝 [`USO-IA.md` template](docs/plantillas/USO-IA.md) (in Spanish): copy it into every submission.
+
+This material was developed with the assistance of generative AI. The commit history records the participation of Claude (Anthropic). The bootcamp author is responsible for its content.
+<!-- uso-ia:fin -->
+
 ## Quality is mandatory
 
 Coverage is measured from week 1. From week 2 on, GitHub Actions rejects any PR below the weekly threshold, which rises to **80%** of business logic and never goes down.
